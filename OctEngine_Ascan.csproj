@@ -25,6 +25,15 @@
 	  <PackageReference Include="System.IO.Ports" Version="5.0.1" />
 	</ItemGroup>
 
+	<ItemGroup>
+	  <Reference Include="NationalInstruments.Common">
+	    <HintPath>C:\Windows\Microsoft.NET\assembly\GAC_MSIL\NationalInstruments.Common\v4.0_19.1.40.49152__dc6ad606294fc298\NationalInstruments.Common.dll</HintPath>
+	  </Reference>
+	  <Reference Include="NationalInstruments.DAQmx">
+	    <HintPath>C:\Windows\Microsoft.NET\assembly\GAC_64\NationalInstruments.DAQmx\v4.0_26.8.40.49592__dc6ad606294fc298\NationalInstruments.DAQmx.dll</HintPath>
+	  </Reference>
+	</ItemGroup>
+
   <ItemGroup>
     <Resource Include="Lib\cor_1to1.ctb">
       <CopyToOutputDirectory>Never</CopyToOutputDirectory>

@@ -1,8 +1,5 @@
 ﻿using System;
 using System.IO;
-using System.Reflection;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -13,8 +10,7 @@ using OctEngine_Ascan.Models;
 namespace OctEngine_Ascan.Engines
 {
     /// <summary>
-    /// 실제 Euresys Frame Grabber 및 OCT 분광기 카메라와 연동되는 Hardware A-Scan 수집 및 DSP 엔진
-    /// (외부 Setup.xml 로딩 및 Galvo/LDPD/Grabber 통합 제어)
+    /// Wasatch USB3 분광기 + NI-USB-6211(갈보/트리거) + LDPD 광원 통합 수집 및 DSP 엔진
     /// </summary>
     public class HardwareOctEngine : IOctAcquisitionEngine
     {
@@ -23,119 +19,74 @@ namespace OctEngine_Ascan.Engines
         private bool _isInitialized = false;
         private bool _isLive = false;
         private int _depthSize = 2048;
+        private int _flybackSamples = 64;
         private CancellationTokenSource _cts;
 
-        // Euresys MultiCam 채널 핸들
-        private uint _channelHandle = 0;
-
-        // DSP 연산용 버퍼 및 Look-Up Table
+        // DSP 연산용 사전 할당 버퍼 (GC 할당 방지)
         private float[] _hanningWindow;
         private float[] _backgroundSpectrum;
         private byte[] _processedAscanBuffer;
-        private double[] _kResampledSpectrum;
 
         // k-Space Resampling 보간용 캐시 테이블
         private int[] _resamplingMap;
         private double[] _resamplingFrac;
 
-        public bool IsLive => _isLive;
-        public bool IsGalvoReady => _galvo != null && _galvo.IsInitialized;
-
-        #region Native Euresys MultiCam P/Invoke
-        private const string MULTICAM_DLL = "MultiCam.dll";
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McOpenDriver(string driverName);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McCreateChannel(string connector, out uint channelHandle);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McSetParamInt(uint handle, string paramName, int value);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McSetParamString(uint handle, string paramName, string value);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McGetParamPtr(uint handle, string paramName, out IntPtr ptr);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McCloseDriver();
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McGetParamInt(uint handle, string paramName, out int value);
-
-        [DllImport(MULTICAM_DLL, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int McGetParamStr(uint handle, string paramName, StringBuilder value, uint maxLength);
-        #endregion
-
         // 하드웨어 컨트롤러
         private LdPdController _ldpd;
         private GalvoController _galvo;
+        private SpectrometerController _spectrometer;
 
-        /// <summary>
-        /// 하드웨어, 외부 XML 설정, k-space LUT 및 DSP 버퍼 초기화
-        /// </summary>
+        public bool IsLive => _isLive;
+        public bool IsGalvoReady => _galvo != null && _galvo.IsInitialized;
+
         public bool Initialize(int depthPoints = 2048)
         {
             _depthSize = depthPoints;
             _processedAscanBuffer = new byte[_depthSize];
             _backgroundSpectrum = new float[_depthSize];
-            _kResampledSpectrum = new double[_depthSize];
 
             InitHanningWindow(_depthSize);
             InitKSpaceResamplingMap(_depthSize);
 
             try
             {
-                // 🌟 [수정 위치 1] 외부 Setup.xml에서 시리얼 포트 및 카메라 설정 읽기
+                // 1. Setup.xml 설정 로드
                 string comPort = "COM4";
                 int baudRate = 115200;
                 int exposure = 5;
                 int lineRate = 50000;
-                LoadSetupXml(ref comPort, ref baudRate, ref exposure, ref lineRate); // XML 파싱 함수 호출
+                string daqDevice = "Dev1";
+                double galvoMaxVoltage = 5.0;
 
+                LoadSetupXml(ref comPort, ref baudRate, ref exposure, ref lineRate, ref daqDevice, ref galvoMaxVoltage, ref _flybackSamples);
+
+                // 2. 광원(SLD) 연결 (광원 포트 실패 시에도 스캐너/분광기 테스트는 가능하도록 경고만 출력)
                 _ldpd = new LdPdController();
-                if (_ldpd.Connect(comPort, baudRate)) //
+                if (_ldpd.Connect(comPort, baudRate))
                 {
-                    _ldpd.SetIntensity(50); // 기본 50% 세팅
+                    _ldpd.SetIntensity(50);
+                    _ldpd.SetLaserOnOff(false); // 스캔 시작 전까지 레이저 대기
                 }
                 else
                 {
                     Console.WriteLine($"[Warning] LDPD Laser Port({comPort}) Connect Failed.");
                 }
-                // Galvo 리소스 추출 및 초기화
-                ExtractEmbeddedResources();
-                _galvo = new GalvoController();
-                _galvo.Initialize("RTC4D2.hex", "cor_1to1.ctb");
 
-                // Euresys Frame Grabber 초기화
-                int status = McOpenDriver(null);
-                if (status != 0)
+                // 3. NI-USB-6211 갈보 및 트리거 초기화
+                _galvo = new GalvoController();
+                if (!_galvo.Initialize(daqDevice, galvoMaxVoltage, lineRate))
                 {
-                    Console.WriteLine($"[MultiCam] 드라이버 오픈 실패. Error Code: {status}");
+                    Console.WriteLine($"[Error] NI-DAQ Galvo({daqDevice}) 초기화 실패.");
                     return false;
                 }
 
-                // 🌟 보드 자동 탐색
-                string detectedBoard = FindAvailableBoardName();
-
-                // 자동 감지된 보드명으로 채널 생성
-                int chStatus = McCreateChannel(detectedBoard, out _channelHandle);
-                if (chStatus != 0 || _channelHandle == 0)
+                // 4. USB 3.0 분광기 초기화
+                _spectrometer = new SpectrometerController();
+                if (!_spectrometer.Initialize(_depthSize, exposure, lineRate))
                 {
-                    // 보드명 직접 전달 실패 시 인덱스 기반(Board0)으로 Fallback 시도
-                    Console.WriteLine($"[MultiCam] '{detectedBoard}' 채널 생성 실패 -> 'Board0' 재시도");
-                    McCreateChannel("Board0", out _channelHandle);
+                    Console.WriteLine("[Error] USB 3.0 분광기 초기화 실패.");
+                    return false;
                 }
-
-                McSetParamString(_channelHandle, "BoardTopology", "MONO");
-                McSetParamString(_channelHandle, "Connector", "M");
-                McSetParamInt(_channelHandle, "ImageSizeX", _depthSize);
-                McSetParamInt(_channelHandle, "ImageSizeY", 1);
-                McSetParamString(_channelHandle, "TrigMode", "HARD");
-                McSetParamString(_channelHandle, "TrigEdge", "GOHIGH");
-                McSetParamInt(_channelHandle, "Exposure", exposure);   // XML 설정 적용
-                McSetParamInt(_channelHandle, "LineRate", lineRate);   // XML 설정 적용
 
                 _isInitialized = true;
                 return true;
@@ -147,9 +98,7 @@ namespace OctEngine_Ascan.Engines
                 return false;
             }
         }
-        /// <summary>
-        /// 🌟 [수정 위치 2] DC Background Spectrum 자동 캡처 함수 (신규 추가)
-        /// </summary>
+
         public bool CaptureBackground(int numAverages = 16)
         {
             if (!_isInitialized) return false;
@@ -158,7 +107,9 @@ namespace OctEngine_Ascan.Engines
             {
                 _ldpd?.SetLaserOnOff(true);
                 _galvo?.MoveToSpot(0, 0);
-                Thread.Sleep(50); // 광원 안정화
+                _spectrometer.SetExternalTriggerMode(false); // 단발 캡처를 위해 내부 프리런 전환
+                _spectrometer.StartAcquisition();
+                Thread.Sleep(50);
 
                 ushort[] rawSpectrum = new ushort[_depthSize];
                 double[] accumSpectrum = new double[_depthSize];
@@ -166,7 +117,7 @@ namespace OctEngine_Ascan.Engines
                 int validFrames = 0;
                 for (int avg = 0; avg < numAverages; avg++)
                 {
-                    if (FetchRawSpectrumFromGrabber(rawSpectrum))
+                    if (_spectrometer.FetchSingleLine(rawSpectrum))
                     {
                         for (int i = 0; i < _depthSize; i++) accumSpectrum[i] += rawSpectrum[i];
                         validFrames++;
@@ -174,59 +125,243 @@ namespace OctEngine_Ascan.Engines
                     Thread.Sleep(5);
                 }
 
-                if (!_isLive) _ldpd?.SetLaserOnOff(false);
+                if (!_isLive)
+                {
+                    _spectrometer.StopAcquisition();
+                    _ldpd?.SetLaserOnOff(false);
+                }
 
                 if (validFrames > 0)
                 {
                     for (int i = 0; i < _depthSize; i++)
-                    {
                         _backgroundSpectrum[i] = (float)(accumSpectrum[i] / validFrames);
-                    }
                     return true;
                 }
                 return false;
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
         }
+
+        public void StartLive()
+        {
+            if (!_isInitialized || _isLive) return;
+
+            // 1D Spot A-Scan 라이브 모드: 갈보를 (0,0)에 고정하고 프리런으로 실시간 신호 확인
+            _galvo?.MoveToSpot(0, 0);
+            _spectrometer.SetExternalTriggerMode(false);
+            _spectrometer.StartAcquisition();
+            _ldpd?.SetLaserOnOff(true);
+
+            _isLive = true;
+            _cts = new CancellationTokenSource();
+            Task.Run(() => HardwareAcquisitionLoop(_cts.Token), _cts.Token);
+        }
+
+        public void StopLive()
+        {
+            if (!_isLive) return;
+
+            _isLive = false;
+            _cts?.Cancel();
+
+            _spectrometer?.StopAcquisition();
+            _ldpd?.SetLaserOnOff(false);
+            _galvo?.Stop();
+        }
+
+        public void MoveGalvoTo(short x, short y)
+        {
+            if (_galvo != null && _galvo.IsInitialized)
+            {
+                _galvo.MoveToSpot(x, y); // NI-USB-6211 AO 즉시 전압 출력
+            }
+        }
+
         /// <summary>
-        /// 외부 실행 디렉터리의 Setup.xml을 다루는 파싱 및 생성 메서드
+        /// 3D 볼륨 수집: 분광기 외부 트리거 대기 -> 갈보/PFI4 동기 스캔 -> Flyback 제외 및 FFT 변환
         /// </summary>
-        private void LoadSetupXml(ref string comPort, ref int baudRate, ref int exposure, ref int lineRate)
+        public async Task<byte[]> AcquireVolumeDataAsync(short startX, short endX, short startY, short pitchY, int xLines, int yFrames)
+        {
+            if (!_isInitialized) throw new InvalidOperationException("Engine is not initialized.");
+            if (_isLive) StopLive();
+
+            int depth = _depthSize;
+            int totalTriggerLinesPerFrame = xLines + _flybackSamples;
+            byte[] volumeBuffer = new byte[xLines * yFrames * depth];
+
+            return await Task.Run(() =>
+            {
+                // 프레임 수신용 버퍼 및 스레드 전용 DSP 작업 버퍼 할당
+                ushort[][] rawFrameBuffer = new ushort[totalTriggerLinesPerFrame][];
+                for (int i = 0; i < totalTriggerLinesPerFrame; i++)
+                    rawFrameBuffer[i] = new ushort[depth];
+
+                double[] workKSpec = new double[depth];
+                double[] workReal = new double[depth];
+                double[] workImag = new double[depth];
+                byte[] lineAscan = new byte[depth];
+
+                try
+                {
+                    // 1. 레이저 ON 및 분광기를 외부 트리거(NI-DAQ PFI4) 대기 상태로 먼저 오픈(Arming)
+                    _ldpd?.SetLaserOnOff(true);
+                    _spectrometer.SetExternalTriggerMode(true);
+                    _spectrometer.StartAcquisition(totalTriggerLinesPerFrame * yFrames);
+
+                    // 2. NI-DAQ 갈보 파형 + 카운터 트리거 펄스 동시 출력 시작
+                    _galvo.ExecuteVolumeScan(startX, endX, startY, pitchY, xLines, yFrames, _flybackSamples);
+
+                    // 3. Y 프레임 단위로 수신하여 앞쪽 유효 xLines만 DSP 처리 (뒤쪽 Flyback 구간은 버림)
+                    for (int y = 0; y < yFrames; y++)
+                    {
+                        bool ok = _spectrometer.FetchFrameLines(rawFrameBuffer, totalTriggerLinesPerFrame, timeoutMs: 2000);
+                        if (!ok)
+                        {
+                            Console.WriteLine($"[Warning] Frame {y}/{yFrames} trigger acquisition timeout.");
+                            break;
+                        }
+
+                        for (int x = 0; x < xLines; x++)
+                        {
+                            ProcessRawToAscan(rawFrameBuffer[x], lineAscan, workKSpec, workReal, workImag);
+                            int dstOffset = ((y * xLines) + x) * depth;
+                            Buffer.BlockCopy(lineAscan, 0, volumeBuffer, dstOffset, depth);
+                        }
+                    }
+
+                    // 4. 하드웨어 파형 출력이 완전히 끝날 때까지 대기 후 종료
+                    _galvo.WaitUntilDone(5000);
+                }
+                finally
+                {
+                    // 예외가 발생하더라도 반드시 갈보 정지 및 레이저 OFF 보장
+                    _galvo?.Stop();
+                    _spectrometer?.StopAcquisition();
+                    _ldpd?.SetLaserOnOff(false);
+                }
+
+                return volumeBuffer;
+            });
+        }
+
+        private async Task HardwareAcquisitionLoop(CancellationToken token)
+        {
+            ushort[] rawSpectrum = new ushort[_depthSize];
+            double[] workKSpec = new double[_depthSize];
+            double[] workReal = new double[_depthSize];
+            double[] workImag = new double[_depthSize];
+
+            while (!token.IsCancellationRequested && _isLive)
+            {
+                if (_spectrometer.FetchSingleLine(rawSpectrum))
+                {
+                    ProcessRawToAscan(rawSpectrum, _processedAscanBuffer, workKSpec, workReal, workImag);
+                    AscanReceived?.Invoke(this, new AscanDataEventArgs(_processedAscanBuffer, rawSpectrum));
+                }
+
+                await Task.Delay(16, token).ConfigureAwait(false);
+            }
+        }
+
+        public bool ReconnectLaser(string portName, int baudRate = 115200)
+        {
+            try
+            {
+                _ldpd?.Disconnect();
+                _ldpd = new LdPdController();
+                return _ldpd.Connect(portName, baudRate);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[HardwareOctEngine] Laser reconnect failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool ReconnectLaser(string portName, int baudRate, out string detailLog)
+        {
+            if (_ldpd == null) _ldpd = new LdPdController();
+            return _ldpd.Connect(portName, baudRate, out detailLog);
+        }
+
+        public void SetLaserIntensity(int percent) => _ldpd?.SetIntensity(percent);
+
+        private void ProcessRawToAscan(ushort[] raw, byte[] outputAscan, double[] kSpec, double[] real, double[] imag)
+        {
+            int n = raw.Length;
+
+            for (int i = 0; i < n; i++)
+            {
+                kSpec[i] = raw[i] - _backgroundSpectrum[i];
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                int idx = _resamplingMap[i];
+                double frac = _resamplingFrac[i];
+
+                double val1 = kSpec[idx];
+                double val2 = (idx < n - 1) ? kSpec[idx + 1] : val1;
+
+                real[i] = (val1 + frac * (val2 - val1)) * _hanningWindow[i];
+                imag[i] = 0.0;
+            }
+
+            ComputeFFT(real, imag);
+
+            int half = n / 2;
+            for (int i = 0; i < half; i++)
+            {
+                double mag = Math.Sqrt(real[i] * real[i] + imag[i] * imag[i]);
+                double logDb = 20.0 * Math.Log10(mag + 1e-6);
+                byte intensity = (byte)Math.Min(255, Math.Max(0, logDb * 3.5));
+
+                int outIdx = i * 2;
+                if (outIdx < n) outputAscan[outIdx] = intensity;
+                if (outIdx + 1 < n) outputAscan[outIdx + 1] = intensity;
+            }
+        }
+
+        private void LoadSetupXml(ref string comPort, ref int baudRate, ref int exposure, ref int lineRate,
+                                  ref string daqDevice, ref double maxVoltage, ref int flybackSamples)
         {
             try
             {
                 string xmlPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Setup.xml");
-
-                if (!File.Exists(xmlPath))
-                {
-                    CreateDefaultSetupXml(xmlPath);
-                }
+                if (!File.Exists(xmlPath)) CreateDefaultSetupXml(xmlPath);
 
                 XDocument doc = XDocument.Load(xmlPath);
+                XElement root = doc.Root?.Name == "Setup" ? doc.Root : doc.Root?.Element("Setup");
+                if (root == null) return;
 
-                // Light Node
-                var lightNode = doc.Root?.Element("Light") ?? doc.Root?.Element("Setup")?.Element("Light");
+                var lightNode = root.Element("Light");
                 if (lightNode != null)
                 {
                     var portElem = lightNode.Element("Port") ?? lightNode.Element("ComPort");
-                    var baudElem = lightNode.Element("BaudRate");
-
-                    if (portElem != null && !string.IsNullOrEmpty(portElem.Value)) comPort = portElem.Value.Trim();
-                    if (baudElem != null && int.TryParse(baudElem.Value, out int pBaud)) baudRate = pBaud;
+                    if (!string.IsNullOrWhiteSpace(portElem?.Value)) comPort = portElem.Value.Trim();
+                    if (int.TryParse(lightNode.Element("BaudRate")?.Value, out int pBaud)) baudRate = pBaud;
                 }
 
-                // Camera Node
-                var camNode = doc.Root?.Element("Camera") ?? doc.Root?.Element("Setup")?.Element("Camera");
+                var camNode = root.Element("Camera");
                 if (camNode != null)
                 {
-                    var expElem = camNode.Element("Exposure");
-                    var lineElem = camNode.Element("LineRate");
-
-                    if (expElem != null && int.TryParse(expElem.Value, out int pExp)) exposure = pExp;
-                    if (lineElem != null && int.TryParse(lineElem.Value, out int pLine)) lineRate = pLine;
+                    if (int.TryParse(camNode.Element("Exposure")?.Value, out int pExp)) exposure = pExp;
+                    if (int.TryParse(camNode.Element("LineRate")?.Value, out int pLine)) lineRate = pLine;
                 }
 
-                Console.WriteLine($"[Config] Loaded Setup.xml -> Port: {comPort}, Baud: {baudRate}, Exposure: {exposure}, LineRate: {lineRate}");
+                var galvoNode = root.Element("Galvo");
+                if (galvoNode != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(galvoNode.Element("DeviceName")?.Value))
+                        daqDevice = galvoNode.Element("DeviceName").Value.Trim();
+                    if (double.TryParse(galvoNode.Element("MaxVoltage")?.Value, out double pVolt))
+                        maxVoltage = pVolt;
+                    if (int.TryParse(galvoNode.Element("FlybackSamples")?.Value, out int pFly))
+                        flybackSamples = pFly;
+                }
             }
             catch (Exception ex)
             {
@@ -242,245 +377,30 @@ namespace OctEngine_Ascan.Engines
                     new XDeclaration("1.0", "utf-8", "yes"),
                     new XElement("Setup",
                         new XElement("Light",
-                            new XElement("Port", "COM5"),
+                            new XElement("Port", "COM4"),
                             new XElement("BaudRate", "115200")
                         ),
                         new XElement("Camera",
                             new XElement("LineRate", 50000),
                             new XElement("Exposure", 5)
+                        ),
+                        new XElement("Galvo",
+                            new XElement("DeviceName", "Dev1"),
+                            new XElement("MaxVoltage", 5.0),
+                            new XElement("FlybackSamples", 64)
                         )
                     )
                 );
                 defaultDoc.Save(filePath);
-                Console.WriteLine($"[Config] Default Setup.xml created at {filePath}");
             }
-            catch { /* 무시 */ }
-        }
-
-        private void ExtractEmbeddedResources()
-        {
-            string[] resourceFiles = { "RTC4D2.hex", "cor_1to1.ctb" };
-            Assembly assembly = Assembly.GetExecutingAssembly();
-            string resourcePrefix = "OctEngine_Ascan.Lib.";
-
-            foreach (string fileName in resourceFiles)
-            {
-                string outputPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
-                if (File.Exists(outputPath)) continue;
-
-                string fullResourceName = resourcePrefix + fileName;
-                using (Stream stream = assembly.GetManifestResourceStream(fullResourceName))
-                {
-                    if (stream == null) continue;
-                    using (FileStream fileStream = File.Create(outputPath))
-                    {
-                        stream.CopyTo(fileStream);
-                    }
-                }
-            }
-        }
-        private string FindAvailableBoardName()
-        {
-            try
-            {
-                // 0은 전체 MultiCam 드라이버 컨텍스트 (MC_CONFIGURATION)
-                int status = McGetParamInt(0, "BoardCount", out int boardCount);
-                if (status != 0 || boardCount <= 0)
-                {
-                    Console.WriteLine("[Warning] Euresys GrabLink 보드가 감지되지 않았습니다. 기본값 'Board0' 시도.");
-                    return "Board0";
-                }
-
-                Console.WriteLine($"[MultiCam] 감지된 프레임 그래버 보드 수: {boardCount}");
-
-                // 보드가 1개 이상이면 0번 보드(첫 번째 보드)를 지정
-                return "Board0";
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[MultiCam] 보드 감지 예외 발생: {ex.Message}. 기본값 'Board0' 사용.");
-                return "Board0";
-            }
-        }
-        public void StartLive()
-        {
-            if (!_isInitialized || _isLive) return;
-
-            McSetParamString(_channelHandle, "ChannelState", "ACTIVE");
-            _ldpd?.SetLaserOnOff(true);
-            _galvo?.MoveToSpot(0, 0);
-
-            _isLive = true;
-            _cts = new CancellationTokenSource();
-
-            Task.Run(() => HardwareAcquisitionLoop(_cts.Token), _cts.Token);
-        }
-        // HardwareOctEngine.cs 내부
-        public void MoveGalvoTo(short x, short y)
-        {
-            if (_galvo != null && _galvo.IsInitialized)
-            {
-                _galvo.MoveToSpot(x, y); // RTC4Wrap.goto_xy(x, y) 호출
-            }
-        }
-        public void StopLive()
-        {
-            if (!_isLive) return;
-
-            McSetParamString(_channelHandle, "ChannelState", "IDLE");
-            _ldpd?.SetLaserOnOff(false);
-            _galvo?.Stop();
-
-            _isLive = false;
-            _cts?.Cancel();
-        }
-        public async Task<byte[]> AcquireVolumeDataAsync(short startX, short endX, short startY, short pitchY, int xLines, int yFrames)
-        {
-            int depth = _depthSize; // 2048
-            byte[] volumeBuffer = new byte[xLines * yFrames * depth];
-
-            return await Task.Run(() =>
-            {
-                // 1. 레이저 ON
-                _ldpd?.SetLaserOnOff(true);
-
-                // 2. Galvo List 스캔 실행
-                _galvo?.ExecuteListScan(startX, endX, startY, pitchY, yFrames);
-
-                // 3. Euresys Frame Grabber에서 (xLines * yFrames) 라인 수집 & DSP 변환
-                // 실제로는 그래버 버퍼 포인터에서 라인별로 ProcessRawToAscan 수행 후 volumeBuffer에 복사
-                // (하드웨어 트리거가 붙어있다면 라인별로 차례대로 복사됨)
-
-                // TODO: 장비 연동 시 프레임 그래버 수신 대기 및 버퍼 채우기 루틴 연결
-
-                // 4. 레이저 OFF 및 Galvo 정지
-                _galvo?.Stop();
-                _ldpd?.SetLaserOnOff(false);
-
-                return volumeBuffer;
-            });
-        }
-        private async Task HardwareAcquisitionLoop(CancellationToken token)
-        {
-            ushort[] rawSpectrum = new ushort[_depthSize];
-
-            while (!token.IsCancellationRequested && _isLive)
-            {
-                bool grabSuccess = FetchRawSpectrumFromGrabber(rawSpectrum);
-
-                if (grabSuccess)
-                {
-                    ProcessRawToAscan(rawSpectrum, _processedAscanBuffer);
-                    AscanReceived?.Invoke(this, new AscanDataEventArgs(_processedAscanBuffer, rawSpectrum));
-                }
-
-                await Task.Delay(16, token).ConfigureAwait(false);
-            }
-        }
-        // HardwareOctEngine.cs 내부에 추가
-
-        /// <summary>
-        /// 외부(UI 등)에서 레이저 포트 변경 요청 시 재연결
-        /// </summary>
-        public bool ReconnectLaser(string portName, int baudRate = 115200)
-        {
-            try
-            {
-                _ldpd?.Disconnect();
-                _ldpd = new LdPdController();
-                bool connected = _ldpd.Connect(portName, baudRate);
-                if (connected)
-                {
-                    Console.WriteLine($"[HardwareOctEngine] Laser reconnected to {portName}");
-                }
-                return connected;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[HardwareOctEngine] Laser reconnect failed: {ex.Message}");
-                return false;
-            }
-        }
-        public bool ReconnectLaser(string portName, int baudRate, out string detailLog)
-        {
-            if (_ldpd == null) _ldpd = new LdPdController();
-            bool result = _ldpd.Connect(portName, baudRate, out detailLog);
-            return result;
-        }
-
-        /// <summary>
-        /// 레이저 세기(0~100%) 조절
-        /// </summary>
-        public void SetLaserIntensity(int percent)
-        {
-            _ldpd?.SetIntensity(percent);
-        }
-        private bool FetchRawSpectrumFromGrabber(ushort[] buffer)
-        {
-            try
-            {
-                McGetParamPtr(_channelHandle, "ImagePointer", out IntPtr imgPtr);
-                if (imgPtr == IntPtr.Zero) return false;
-
-                // ushort[] 버퍼는 short[]로 캐스팅하지 않고 short[] 임시 버퍼나 unsafe/블록 복사를 사용합니다.
-                short[] temp = new short[_depthSize];
-                Marshal.Copy(imgPtr, temp, 0, _depthSize);
-                Buffer.BlockCopy(temp, 0, buffer, 0, _depthSize * sizeof(ushort));
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private void ProcessRawToAscan(ushort[] raw, byte[] outputAscan)
-        {
-            int n = raw.Length;
-            double[] real = new double[n];
-            double[] imag = new double[n];
-
-            for (int i = 0; i < n; i++)
-            {
-                _kResampledSpectrum[i] = raw[i] - _backgroundSpectrum[i];
-            }
-
-            for (int i = 0; i < n; i++)
-            {
-                int idx = _resamplingMap[i];
-                double frac = _resamplingFrac[i];
-
-                double val1 = _kResampledSpectrum[idx];
-                double val2 = (idx < n - 1) ? _kResampledSpectrum[idx + 1] : val1;
-
-                double interpolatedVal = val1 + frac * (val2 - val1);
-                real[i] = interpolatedVal * _hanningWindow[i];
-                imag[i] = 0.0;
-            }
-
-            ComputeFFT(real, imag);
-
-            int half = n / 2;
-            for (int i = 0; i < half; i++)
-            {
-                double mag = Math.Sqrt(real[i] * real[i] + imag[i] * imag[i]);
-                double logDb = 20.0 * Math.Log10(mag + 1e-6);
-
-                byte intensity = (byte)Math.Min(255, Math.Max(0, logDb * 3.5));
-
-                int outIdx = i * 2;
-                if (outIdx < n) outputAscan[outIdx] = intensity;
-                if (outIdx + 1 < n) outputAscan[outIdx + 1] = intensity;
-            }
+            catch { }
         }
 
         private void InitHanningWindow(int size)
         {
             _hanningWindow = new float[size];
             for (int i = 0; i < size; i++)
-            {
                 _hanningWindow[i] = (float)(0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (size - 1))));
-            }
         }
 
         private void InitKSpaceResamplingMap(int size)
@@ -488,8 +408,9 @@ namespace OctEngine_Ascan.Engines
             _resamplingMap = new int[size];
             _resamplingFrac = new double[size];
 
+            // TODO: 분광기 입고 후 성적서의 다항식 계수(C0, C1, C2, C3) 기반으로 교체
             double lambdaStart = 800.0;
-            double lambdaEnd = 900.0;
+            double lambdaEnd = 880.0; // CS800-840 중심파장 840nm 기준 기본 대역
 
             double kMin = 2.0 * Math.PI / lambdaEnd;
             double kMax = 2.0 * Math.PI / lambdaStart;
@@ -534,7 +455,7 @@ namespace OctEngine_Ascan.Engines
 
             for (int len = 2; len <= n; len <<= 1)
             {
-                double ang = 2 * Math.PI / len * -1;
+                double ang = -2.0 * Math.PI / len;
                 double wlen_r = Math.Cos(ang);
                 double wlen_i = Math.Sin(ang);
 
@@ -542,11 +463,12 @@ namespace OctEngine_Ascan.Engines
                 {
                     double w_r = 1.0;
                     double w_i = 0.0;
+                    int halfLen = len / 2;
 
-                    for (int j = 0; j < len / 2; j++)
+                    for (int j = 0; j < halfLen; j++)
                     {
                         int u = i + j;
-                        int v = i + j + len / 2;
+                        int v = u + halfLen;
 
                         double vr = real[v] * w_r - imag[v] * w_i;
                         double vi = real[v] * w_i + imag[v] * w_r;
@@ -556,10 +478,9 @@ namespace OctEngine_Ascan.Engines
                         real[u] += vr;
                         imag[u] += vi;
 
-                        double w_r_next = w_r * wlen_r - w_i * wlen_i;
-                        double w_i_next = w_r * wlen_i + w_i * wlen_r;
-                        w_r = w_r_next;
-                        w_i = w_i_next;
+                        double next_r = w_r * wlen_r - w_i * wlen_i;
+                        w_i = w_r * wlen_i + w_i * wlen_r;
+                        w_r = next_r;
                     }
                 }
             }
@@ -579,9 +500,10 @@ namespace OctEngine_Ascan.Engines
         public void Dispose()
         {
             StopLive();
+            _spectrometer?.Dispose();
             _ldpd?.Disconnect();
-            _galvo?.Stop(); 
-            _cts?.Dispose(); 
+            _galvo?.Dispose();
+            _cts?.Dispose();
         }
     }
 }
