@@ -46,7 +46,6 @@ namespace OctEngine_Ascan.Engines
             _backgroundSpectrum = new float[_depthSize];
 
             InitHanningWindow(_depthSize);
-            InitKSpaceResamplingMap(_depthSize);
 
             try
             {
@@ -82,12 +81,14 @@ namespace OctEngine_Ascan.Engines
 
                 // 4. USB 3.0 분광기 초기화
                 _spectrometer = new SpectrometerController();
+                _spectrometer.SimulationMode = _specSimMode;
                 if (!_spectrometer.Initialize(_depthSize, exposure, lineRate))
                 {
                     Console.WriteLine("[Error] USB 3.0 분광기 초기화 실패.");
                     return false;
                 }
-
+                InitKSpaceResamplingMap(_depthSize, _calibC0, _calibC1, _calibC2, _calibC3);
+                
                 _isInitialized = true;
                 return true;
             }
@@ -108,7 +109,7 @@ namespace OctEngine_Ascan.Engines
                 _ldpd?.SetLaserOnOff(true);
                 _galvo?.MoveToSpot(0, 0);
                 _spectrometer.SetExternalTriggerMode(false); // 단발 캡처를 위해 내부 프리런 전환
-                _spectrometer.StartAcquisition();
+                _spectrometer.StartAcquisition(1,0);
                 Thread.Sleep(50);
 
                 ushort[] rawSpectrum = new ushort[_depthSize];
@@ -152,7 +153,7 @@ namespace OctEngine_Ascan.Engines
             // 1D Spot A-Scan 라이브 모드: 갈보를 (0,0)에 고정하고 프리런으로 실시간 신호 확인
             _galvo?.MoveToSpot(0, 0);
             _spectrometer.SetExternalTriggerMode(false);
-            _spectrometer.StartAcquisition();
+            _spectrometer.StartAcquisition(1,0);
             _ldpd?.SetLaserOnOff(true);
 
             _isLive = true;
@@ -209,7 +210,7 @@ namespace OctEngine_Ascan.Engines
                     // 1. 레이저 ON 및 분광기를 외부 트리거(NI-DAQ PFI4) 대기 상태로 먼저 오픈(Arming)
                     _ldpd?.SetLaserOnOff(true);
                     _spectrometer.SetExternalTriggerMode(true);
-                    _spectrometer.StartAcquisition(totalTriggerLinesPerFrame * yFrames);
+                    _spectrometer.StartAcquisition(linesPerFrame: totalTriggerLinesPerFrame, expectedFrames: yFrames);
 
                     // 2. NI-DAQ 갈보 파형 + 카운터 트리거 펄스 동시 출력 시작
                     _galvo.ExecuteVolumeScan(startX, endX, startY, pitchY, xLines, yFrames, _flybackSamples);
@@ -233,7 +234,7 @@ namespace OctEngine_Ascan.Engines
                     }
 
                     // 4. 하드웨어 파형 출력이 완전히 끝날 때까지 대기 후 종료
-                    _galvo.WaitUntilDone(5000);
+                    _galvo.WaitUntilDone(30000);
                 }
                 finally
                 {
@@ -350,6 +351,13 @@ namespace OctEngine_Ascan.Engines
                 {
                     if (int.TryParse(camNode.Element("Exposure")?.Value, out int pExp)) exposure = pExp;
                     if (int.TryParse(camNode.Element("LineRate")?.Value, out int pLine)) lineRate = pLine;
+                    if (bool.TryParse(camNode.Element("SimulationMode")?.Value, out bool pSim)) _specSimMode = pSim;
+
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    if (double.TryParse(camNode.Element("C0")?.Value, System.Globalization.NumberStyles.Float, inv, out double c0)) _calibC0 = c0;
+                    if (double.TryParse(camNode.Element("C1")?.Value, System.Globalization.NumberStyles.Float, inv, out double c1)) _calibC1 = c1;
+                    if (double.TryParse(camNode.Element("C2")?.Value, System.Globalization.NumberStyles.Float, inv, out double c2)) _calibC2 = c2;
+                    if (double.TryParse(camNode.Element("C3")?.Value, System.Globalization.NumberStyles.Float, inv, out double c3)) _calibC3 = c3;
                 }
 
                 var galvoNode = root.Element("Galvo");
@@ -381,8 +389,13 @@ namespace OctEngine_Ascan.Engines
                             new XElement("BaudRate", "115200")
                         ),
                         new XElement("Camera",
+                            new XElement("SimulationMode", true), // 실제 SDK 연동 후 false로 변경
                             new XElement("LineRate", 50000),
-                            new XElement("Exposure", 5)
+                            new XElement("Exposure", 5),
+                            new XElement("C0", 800.0),
+                            new XElement("C1", 0.03908158),
+                            new XElement("C2", 0.0),
+                            new XElement("C3", 0.0)
                         ),
                         new XElement("Galvo",
                             new XElement("DeviceName", "Dev1"),
@@ -402,42 +415,50 @@ namespace OctEngine_Ascan.Engines
             for (int i = 0; i < size; i++)
                 _hanningWindow[i] = (float)(0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (size - 1))));
         }
+        // HardwareOctEngine 클래스 멤버 필드 추가 (기본값: 800~880nm 선형 근사치, 입고 후 Setup.xml에서 성적서 값으로 교체)
+        private bool _specSimMode = false;
+        private double _calibC0 = 800.0;
+        private double _calibC1 = 80.0 / 2047.0;
+        private double _calibC2 = 0.0;
+        private double _calibC3 = 0.0;
 
-        private void InitKSpaceResamplingMap(int size)
+        private void InitKSpaceResamplingMap(int size, double c0, double c1, double c2, double c3)
         {
             _resamplingMap = new int[size];
             _resamplingFrac = new double[size];
 
-            // TODO: 분광기 입고 후 성적서의 다항식 계수(C0, C1, C2, C3) 기반으로 교체
-            double lambdaStart = 800.0;
-            double lambdaEnd = 880.0; // CS800-840 중심파장 840nm 기준 기본 대역
+            // 1. 픽셀별 실제 파장(nm) 및 파수 k(p) = 2*pi / lambda(p) 계산
+            double[] kActual = new double[size];
+            for (int p = 0; p < size; p++)
+            {
+                double lambda = c0 + p * (c1 + p * (c2 + p * c3));
+                kActual[p] = 2.0 * Math.PI / Math.Max(1.0, lambda);
+            }
 
-            double kMin = 2.0 * Math.PI / lambdaEnd;
-            double kMax = 2.0 * Math.PI / lambdaStart;
-            double dK = (kMax - kMin) / (size - 1);
+            // 2. 등간격 k 그리드 생성 및 단조 구간 탐색(O(N))으로 보간 인덱스/비율 캐싱
+            double kStart = kActual[0];
+            double kEnd = kActual[size - 1];
+            double dK = (kEnd - kStart) / (size - 1);
+            bool descending = kStart > kEnd;
 
+            int cursor = 0;
             for (int i = 0; i < size; i++)
             {
-                double targetK = kMin + i * dK;
-                double targetLambda = (2.0 * Math.PI) / targetK;
+                double targetK = kStart + i * dK;
 
-                double pixelIdx = ((targetLambda - lambdaStart) / (lambdaEnd - lambdaStart)) * (size - 1);
-                pixelIdx = Math.Min(size - 1, Math.Max(0, pixelIdx));
-
-                int baseIdx = (int)Math.Floor(pixelIdx);
-                double frac = pixelIdx - baseIdx;
-
-                if (baseIdx >= size - 1)
+                while (cursor < size - 2 && (descending ? kActual[cursor + 1] > targetK : kActual[cursor + 1] < targetK))
                 {
-                    baseIdx = size - 2;
-                    frac = 1.0;
+                    cursor++;
                 }
 
-                _resamplingMap[i] = baseIdx;
+                double denom = kActual[cursor + 1] - kActual[cursor];
+                double frac = Math.Abs(denom) > 1e-15 ? (targetK - kActual[cursor]) / denom : 0.0;
+                frac = Math.Max(0.0, Math.Min(1.0, frac));
+
+                _resamplingMap[i] = cursor;
                 _resamplingFrac[i] = frac;
             }
         }
-
         private void ComputeFFT(double[] real, double[] imag)
         {
             int n = real.Length;

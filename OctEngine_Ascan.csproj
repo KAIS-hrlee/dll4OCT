@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
     <Platforms>AnyCPU;x64</Platforms>
+	<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -10,16 +11,6 @@
     <EmbeddedResource Remove="OctEngine_Test\**" />
     <None Remove="OctEngine_Test\**" />
   </ItemGroup>
-
-  <ItemGroup>
-    <None Remove="Lib\cor_1to1.ctb" />
-    <None Remove="Lib\RTC4D2.hex" />
-  </ItemGroup>
-
-	<ItemGroup>
-		<EmbeddedResource Include="Lib\RTC4D2.hex" />
-		<EmbeddedResource Include="Lib\cor_1to1.ctb" />
-	</ItemGroup>
 
 	<ItemGroup>
 	  <PackageReference Include="System.IO.Ports" Version="5.0.1" />
@@ -33,20 +24,5 @@
 	    <HintPath>C:\Windows\Microsoft.NET\assembly\GAC_64\NationalInstruments.DAQmx\v4.0_26.8.40.49592__dc6ad606294fc298\NationalInstruments.DAQmx.dll</HintPath>
 	  </Reference>
 	</ItemGroup>
-
-  <ItemGroup>
-    <Resource Include="Lib\cor_1to1.ctb">
-      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
-    </Resource>
-    <Resource Include="Lib\RTC4D2.hex">
-      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
-    </Resource>
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Update="Lib\MultiCam.dll">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </None>
-  </ItemGroup>
 
 </Project>
