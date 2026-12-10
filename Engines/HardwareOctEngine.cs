@@ -36,9 +36,20 @@ namespace OctEngine_Ascan.Engines
         private double _calibC3 = 0.0;
 
         // DSP 연산용 사전 할당 버퍼 (단정밀도 float 통일로 메모리 대역폭 절약)
-        private float[] _hanningWindow;
+        private Complex32[] _windowDispersionTable;
         private float[] _backgroundSpectrum;
         private byte[] _processedAscanBuffer;
+
+        /// <summary>2차·3차 수치 분산 보상 계수 (정규화 파수 u in [-1, 1] 기준 rad, 일반 튜닝 범위: -30.0 ~ +30.0)</summary>
+        public double DispersionA2 { get; private set; } = 0.0;
+        public double DispersionA3 { get; private set; } = 0.0;
+
+        /// <summary>로그 스케일 다이나믹 레인지 윈도우 (MinDb 이하 노이즈는 0 블랙아웃, MaxDb 이상은 255 클리핑)</summary>
+        public double MinDb { get; set; } = 66.0;
+        public double MaxDb { get; set; } = 118.0;
+
+        /// <summary>FFT 직후 z=0 최상단 잔류 DC 자기상관 아티팩트를 제거할 픽셀 수</summary>
+        public int DcCutoffBins { get; set; } = 6;
 
         // k-Space Resampling 보간용 캐시 테이블
         private int[] _resamplingMap;
@@ -89,8 +100,6 @@ namespace OctEngine_Ascan.Engines
             Control.MaxDegreeOfParallelism = 1;
             Console.WriteLine($"[DSP] Native MKL Active: {IsNativeMklActive} (Provider: {FourierTransformControl.Provider})");
 
-            InitHanningWindow(_spectrumSize);
-
             try
             {
                 // 1. Setup.xml 설정 로드
@@ -102,6 +111,7 @@ namespace OctEngine_Ascan.Engines
                 double galvoMaxVoltage = 5.0;
 
                 LoadSetupXml(ref comPort, ref baudRate, ref exposure, ref lineRate, ref daqDevice, ref galvoMaxVoltage, ref _flybackSamples);
+                RebuildWindowDispersionTable(_spectrumSize, DispersionA2, DispersionA3);
 
                 // XML에서 읽은 UseHalfDepthOutput 기준 출력 버퍼 크기 재확인
                 _processedAscanBuffer = new byte[OutputDepthSize];
@@ -367,12 +377,11 @@ namespace OctEngine_Ascan.Engines
 
         public void SetLaserIntensity(int percent) => _ldpd?.SetIntensity(percent);
 
-        /// <summary>
-        /// Raw 스펙트럼 1라인 -> 배경 차감 -> k-Space 보간 & 해닝 윈도우 -> MKL FFT -> dB 스케일 직접 기록
-        /// </summary>
+        // 4) ProcessRawToAscan() 전체 교체
         private void ProcessRawToAscan(ushort[] raw, byte[] dstBuffer, int dstOffset, float[] kSpec, Complex32[] fftBuffer)
         {
             int n = _spectrumSize;
+            Complex32[] wdTable = _windowDispersionTable;
 
             // 1. Background 스펙트럼 차감
             for (int i = 0; i < n; i++)
@@ -380,7 +389,7 @@ namespace OctEngine_Ascan.Engines
                 kSpec[i] = raw[i] - _backgroundSpectrum[i];
             }
 
-            // 2. 등간격 파수(k) 선형 보간 및 Hanning Window 적용
+            // 2. 등간격 파수(k) 선형 보간 + Hanning Window + 수치 분산 보상 복소 위상 동시 적용
             for (int i = 0; i < n; i++)
             {
                 int idx = _resamplingMap[i];
@@ -388,36 +397,54 @@ namespace OctEngine_Ascan.Engines
 
                 float val1 = kSpec[idx];
                 float val2 = (idx < n - 1) ? kSpec[idx + 1] : val1;
+                float sample = val1 + frac * (val2 - val1);
 
-                fftBuffer[i] = new Complex32((val1 + frac * (val2 - val1)) * _hanningWindow[i], 0f);
+                Complex32 wd = wdTable[i];
+                fftBuffer[i] = new Complex32(sample * wd.Real, sample * wd.Imaginary);
             }
 
-            // 3. 고속 Forward FFT (기존 ComputeFFT와 동일하게 스케일 무보정)
+            // 3. 고속 Forward FFT
             Fourier.Forward(fftBuffer, FourierOptions.NoScaling);
 
-            // 4. Magnitude -> Log(dB) -> 8-bit 변환
-            // 20 * log10(sqrt(re^2 + im^2)) == 10 * log10(re^2 + im^2) 성질로 Math.Sqrt 호출 제거
+            // 4. 상단 DC 아티팩트 마스킹 및 [MinDb ~ MaxDb] 다이나믹 레인지 윈도윙 -> 8-bit 변환
             int half = n / 2;
+            int dcCut = Math.Max(0, Math.Min(half, DcCutoffBins));
+            double minDb = MinDb;
+            double invDbSpan = 255.0 / Math.Max(1.0, MaxDb - minDb);
+
             if (UseHalfDepthOutput)
             {
-                for (int i = 0; i < half; i++)
+                for (int i = 0; i < dcCut; i++)
+                    dstBuffer[dstOffset + i] = 0;
+
+                for (int i = dcCut; i < half; i++)
                 {
                     float re = fftBuffer[i].Real;
                     float im = fftBuffer[i].Imaginary;
                     double magSq = (double)re * re + (double)im * im;
                     double logDb = 10.0 * Math.Log10(magSq + 1e-12);
-                    dstBuffer[dstOffset + i] = (byte)Math.Min(255, Math.Max(0, logDb * 3.5));
+                    double scaled = (logDb - minDb) * invDbSpan;
+
+                    dstBuffer[dstOffset + i] = scaled <= 0.0 ? (byte)0 : (scaled >= 255.0 ? (byte)255 : (byte)scaled);
                 }
             }
             else
             {
-                for (int i = 0; i < half; i++)
+                for (int i = 0; i < dcCut; i++)
+                {
+                    int outIdx = dstOffset + (i * 2);
+                    dstBuffer[outIdx] = 0;
+                    dstBuffer[outIdx + 1] = 0;
+                }
+
+                for (int i = dcCut; i < half; i++)
                 {
                     float re = fftBuffer[i].Real;
                     float im = fftBuffer[i].Imaginary;
                     double magSq = (double)re * re + (double)im * im;
                     double logDb = 10.0 * Math.Log10(magSq + 1e-12);
-                    byte intensity = (byte)Math.Min(255, Math.Max(0, logDb * 3.5));
+                    double scaled = (logDb - minDb) * invDbSpan;
+                    byte intensity = scaled <= 0.0 ? (byte)0 : (scaled >= 255.0 ? (byte)255 : (byte)scaled);
 
                     int outIdx = dstOffset + (i * 2);
                     dstBuffer[outIdx] = intensity;
@@ -425,7 +452,6 @@ namespace OctEngine_Ascan.Engines
                 }
             }
         }
-
         private void LoadSetupXml(ref string comPort, ref int baudRate, ref int exposure, ref int lineRate,
                                   ref string daqDevice, ref double maxVoltage, ref int flybackSamples)
         {
@@ -471,6 +497,17 @@ namespace OctEngine_Ascan.Engines
                     if (int.TryParse(galvoNode.Element("FlybackSamples")?.Value, out int pFly))
                         flybackSamples = pFly;
                 }
+
+                var dspNode = root.Element("Dsp");
+                if (dspNode != null)
+                {
+                    var inv = CultureInfo.InvariantCulture;
+                    if (double.TryParse(dspNode.Element("MinDb")?.Value, NumberStyles.Float, inv, out double minD)) MinDb = minD;
+                    if (double.TryParse(dspNode.Element("MaxDb")?.Value, NumberStyles.Float, inv, out double maxD)) MaxDb = maxD;
+                    if (double.TryParse(dspNode.Element("DispersionA2")?.Value, NumberStyles.Float, inv, out double a2)) DispersionA2 = a2;
+                    if (double.TryParse(dspNode.Element("DispersionA3")?.Value, NumberStyles.Float, inv, out double a3)) DispersionA3 = a3;
+                    if (int.TryParse(dspNode.Element("DcCutoffBins")?.Value, out int dcBins)) DcCutoffBins = dcBins;
+                }
             }
             catch (Exception ex)
             {
@@ -499,6 +536,13 @@ namespace OctEngine_Ascan.Engines
                             new XElement("C2", 0.0),
                             new XElement("C3", 0.0)
                         ),
+                        new XElement("Dsp",
+                            new XElement("MinDb", 66.0),
+                            new XElement("MaxDb", 118.0),
+                            new XElement("DispersionA2", 0.0),
+                            new XElement("DispersionA3", 0.0),
+                            new XElement("DcCutoffBins", 6)
+                        ),
                         new XElement("Galvo",
                             new XElement("DeviceName", "Dev1"),
                             new XElement("MaxVoltage", 5.0),
@@ -510,12 +554,40 @@ namespace OctEngine_Ascan.Engines
             }
             catch { }
         }
-
-        private void InitHanningWindow(int size)
+        // 3) 실시간 UI 슬라이더 연동용 메서드 및 사전 캐싱 테이블 빌더 (기존 InitHanningWindow 대체)
+        public void SetDispersion(double a2, double a3)
         {
-            _hanningWindow = new float[size];
+            DispersionA2 = a2;
+            DispersionA3 = a3;
+            RebuildWindowDispersionTable(_spectrumSize, a2, a3);
+        }
+
+        public void SetDynamicRange(double minDb, double maxDb)
+        {
+            MinDb = minDb;
+            MaxDb = Math.Max(minDb + 1.0, maxDb);
+        }
+
+        private void RebuildWindowDispersionTable(int size, double a2, double a3)
+        {
+            if (size <= 1) return;
+
+            var table = new Complex32[size];
+            double half = (size - 1) * 0.5;
+
             for (int i = 0; i < size; i++)
-                _hanningWindow[i] = (float)(0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (size - 1))));
+            {
+                double w = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (size - 1)));
+                double u = (i - half) / half; // [-1.0, +1.0] 정규화 파수
+                double phase = (a2 * u * u) + (a3 * u * u * u);
+
+                table[i] = new Complex32(
+                    (float)(w * Math.Cos(phase)),
+                    (float)(w * Math.Sin(phase)));
+            }
+
+            // 스레드 안전 원자적 참조 교체 (50kHz 스트리밍 중 락 없이 즉시 반영)
+            _windowDispersionTable = table;
         }
 
         private void InitKSpaceResamplingMap(int size, double c0, double c1, double c2, double c3)
