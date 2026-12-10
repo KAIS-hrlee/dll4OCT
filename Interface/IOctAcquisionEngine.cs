@@ -12,6 +12,7 @@ namespace OctEngine_Ascan.Interfaces
         /// 실시간 A-Scan 데이터 수신 이벤트
         /// </summary>
         event EventHandler<AscanDataEventArgs> AscanReceived;
+        event EventHandler<BscanDataEventArgs> BscanReceived;
 
         /// <summary>
         /// 하드웨어 및 내부 버퍼 초기화

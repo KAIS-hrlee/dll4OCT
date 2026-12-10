@@ -11,6 +11,7 @@ namespace OctEngine_Ascan.Engines
     public class DummyOctEngine : IOctAcquisitionEngine
     {
         public event EventHandler<AscanDataEventArgs> AscanReceived;
+        public event EventHandler<BscanDataEventArgs> BscanReceived;
 
         private bool _isLive = false;
         private CancellationTokenSource _cts;
