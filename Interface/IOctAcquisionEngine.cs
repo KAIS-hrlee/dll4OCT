@@ -18,6 +18,7 @@ namespace OctEngine_Ascan.Interfaces
         /// 하드웨어 및 내부 버퍼 초기화
         /// </summary>
         bool Initialize(int depthPoints = 2048);
+        bool CaptureBackground(int numAverages = 16);
 
         /// <summary>
         /// 실시간 라이브 수신 시작

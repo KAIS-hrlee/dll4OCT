@@ -88,5 +88,10 @@ namespace OctEngine_Ascan.Engines
             // 장비가 없을 때 테스트용 빈(더미) 볼륨 버퍼 반환
             return await Task.Run(() => new byte[xLines * yFrames * _depthSize]);
         }
+
+        public bool CaptureBackground(int numAverages = 16)
+        {
+            throw new NotImplementedException();
+        }
     }
 }
