@@ -59,6 +59,8 @@ namespace OctEngine_Ascan.Engines
         private LdPdController _ldpd;
         private GalvoController _galvo;
         private SpectrometerController _spectrometer;
+        public string LastError { get; private set; } = string.Empty;
+        public event Action<string> LogGenerated;
 
         /// <summary>
         /// true(권장): FFT 유효 깊이(1024 byte)만 출력하여 볼륨 메모리/렌더링 부하 50% 절감
@@ -105,7 +107,7 @@ namespace OctEngine_Ascan.Engines
                 // 1. Setup.xml 설정 로드
                 string comPort = "COM4";
                 int baudRate = 115200;
-                int exposure = 5;
+                double exposure = 3.33;
                 int lineRate = 50000;
                 string daqDevice = "Dev1";
                 double galvoMaxVoltage = 5.0;
@@ -140,13 +142,13 @@ namespace OctEngine_Ascan.Engines
                 }
 
                 // 4. USB 3.0 분광기 초기화 (Initialize 호출 전에 SimulationMode 먼저 반영)
-                _spectrometer = new SpectrometerController
-                {
-                    SimulationMode = _specSimMode
-                };
+                _spectrometer = new SpectrometerController { SimulationMode = _specSimMode };
+                _spectrometer.LogGenerated += msg => LogGenerated?.Invoke(msg);
+
                 if (!_spectrometer.Initialize(_spectrumSize, exposure, lineRate))
                 {
-                    Console.WriteLine("[Error] USB 3.0 분광기 초기화 실패.");
+                    LastError = _spectrometer.LastError;
+                    LogGenerated?.Invoke($"[Error] 분광기 초기화 실패: {LastError}");
                     return false;
                 }
 
@@ -452,7 +454,7 @@ namespace OctEngine_Ascan.Engines
                 }
             }
         }
-        private void LoadSetupXml(ref string comPort, ref int baudRate, ref int exposure, ref int lineRate,
+        private void LoadSetupXml(ref string comPort, ref int baudRate, ref double exposure, ref int lineRate,
                                   ref string daqDevice, ref double maxVoltage, ref int flybackSamples)
         {
             try
@@ -475,8 +477,8 @@ namespace OctEngine_Ascan.Engines
                 var camNode = root.Element("Camera");
                 if (camNode != null)
                 {
-                    if (int.TryParse(camNode.Element("Exposure")?.Value, out int pExp)) exposure = pExp;
-                    if (int.TryParse(camNode.Element("LineRate")?.Value, out int pLine)) lineRate = pLine;
+                    if (double.TryParse(camNode.Element("Exposure")?.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double pExp)) exposure = pExp;
+                    if (int.TryParse(camNode.Element("LineRate")?.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out int pLine)) lineRate = pLine;
                     if (bool.TryParse(camNode.Element("SimulationMode")?.Value, out bool pSim)) _specSimMode = pSim;
                     if (bool.TryParse(camNode.Element("HalfDepthOutput")?.Value, out bool pHalf)) UseHalfDepthOutput = pHalf;
 
@@ -530,7 +532,7 @@ namespace OctEngine_Ascan.Engines
                             new XElement("SimulationMode", true),
                             new XElement("HalfDepthOutput", true),
                             new XElement("LineRate", 50000),
-                            new XElement("Exposure", 5),
+                            new XElement("Exposure", 3.33),
                             new XElement("C0", 800.0),
                             new XElement("C1", 0.03908158),
                             new XElement("C2", 0.0),
