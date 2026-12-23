@@ -35,11 +35,7 @@ namespace OctEngine_Ascan.Engines
     {
         public event EventHandler<AscanDataEventArgs> AscanReceived;
         public event EventHandler<BscanDataEventArgs> BscanReceived;
-
-        /// <summary>연속 2D B-Scan 라이브 모드 전용 프레임 이벤트 (볼륨 스캔 진행률 로그와 분리)</summary>
         public event EventHandler<BscanDataEventArgs> LiveBscanReceived;
-
-        /// <summary>Release 빌드에서도 상위 WPF 로그창으로 초기화·경고·벤치마크 메시지를 전달하는 이벤트</summary>
         public event Action<string> LogGenerated;
 
         private bool _isInitialized = false;
@@ -50,7 +46,7 @@ namespace OctEngine_Ascan.Engines
         private int _spectrumSize = 2048;
         private int _lineRateHz = 50000;
         private int _flybackSamples = 64;
-        private int _maxDspThreads = 0; // 0이면 (논리코어 - 2) 자동 배분
+        private int _maxDspThreads = 0;
 
         private CancellationTokenSource _liveCts;
         private CancellationTokenSource _volumeScanCts;
@@ -65,7 +61,27 @@ namespace OctEngine_Ascan.Engines
         private string _configuredRemapPath = string.Empty;
         private bool _invertRemapPhase = false;
 
-        // Lock-Free 원자적 교체용 보간 테이블 묶음
+        // Light 설정 파라미터
+        private string _lightType = "Serial"; // Serial | NiAo | NiDio
+        private string _lightDaqChannel = "Dev2/ao0";
+        private double _lightMinVolts = 0.0;
+        private double _lightMaxVolts = 5.0;
+        private bool _lightInvertLogic = true;
+
+        // Galvo 물리 캘리브레이션·타이밍 설정 파라미터
+        private double _galvoVoltsPerMmX = 1.0;
+        private double _galvoVoltsPerMmY = 1.0;
+        private double _galvoOffsetVoltsX = 0.0;
+        private double _galvoOffsetVoltsY = 0.0;
+        private bool _galvoInvertX = false;
+        private bool _galvoInvertY = false;
+        private double _galvoDefaultFovXMm = 4.0;
+        private double _galvoDefaultFovYMm = 4.0;
+        private int _galvoImagingTailSamples = 20;
+        private int _galvoServoLagSamples = 0;
+        private int _galvoSettlingTimeMs = 200;
+        private string _galvoTriggerTerminal = string.Empty;
+
         private sealed class ResamplingLut
         {
             public readonly int[] Map;
@@ -79,12 +95,11 @@ namespace OctEngine_Ascan.Engines
         }
 
         private volatile ResamplingLut _resamplingLut;
-        private double[] _baseDispersionPhase; // remap.txt 2번째 줄 픽셀별 고정 분산 위상(rad)
+        private double[] _baseDispersionPhase;
         private volatile Complex32[] _windowDispersionTable;
         private float[] _backgroundSpectrum;
         private byte[] _processedAscanBuffer;
 
-        // 기본 시리얼 광원 어댑터 (추후 NI AO 광감쇠기 등으로 교체 가능)
         private sealed class SerialLdPdLightAdapter : IOctLightController
         {
             public LdPdController Inner { get; private set; } = new LdPdController();
@@ -126,42 +141,36 @@ namespace OctEngine_Ascan.Engines
             }
         }
 
-        // 하드웨어 컨트롤러
         private SerialLdPdLightAdapter _serialLight;
         private IOctLightController _light;
         private GalvoController _galvo;
         private SpectrometerController _spectrometer;
 
-        /// <summary>마지막 초기화 또는 하드웨어 오류 메시지</summary>
         public string LastError { get; private set; } = string.Empty;
 
-        /// <summary>2차·3차 수치 분산 보상 미세 조정 계수 (remap.txt 기본 위상 위에 합산됨)</summary>
         public double DispersionA2 { get; private set; } = 0.0;
         public double DispersionA3 { get; private set; } = 0.0;
 
-        /// <summary>로그 스케일 다이나믹 레인지 윈도우 [MinDb ~ MaxDb] -> [0 ~ 255]</summary>
         public double MinDb { get; set; } = 66.0;
         public double MaxDb { get; set; } = 118.0;
-
-        /// <summary>FFT 직후 z=0 최상단 잔류 DC 자기상관 아티팩트를 0으로 마스킹할 픽셀 수</summary>
         public int DcCutoffBins { get; set; } = 12;
 
-        /// <summary>스펙트럼 저주파 광원 포락선(SLD Gaussian Envelope) 및 DC 드리프트 실시간 제거 여부</summary>
         public bool EnableSpectralHighpass { get; set; } = true;
-
-        /// <summary>슬라이딩 평균 Highpass 반폭 (기본 64 -> 129px 평균 차감, z &lt; 16 저주파만 선택 억제)</summary>
         public int HighpassHalfWindow { get; set; } = 64;
 
-        /// <summary>광학계 공기 중 축 방향 최대 촬영 깊이 (default.json 실전 스펙: 2.6 mm)</summary>
+        /// <summary>공기 중 축 방향 촬영 깊이 (default.json: 2.6 mm)</summary>
         public double AxialRangeMm { get; set; } = 2.6;
 
-        /// <summary>외부 실측 교정 테이블(remap.txt) 적용 여부 및 파일 경로</summary>
+        /// <summary>기본 기준 가로·세로 FOV 및 직전 스캔된 실제 물리 FOV (mm)</summary>
+        public double DefaultFovXMm => _galvo != null ? _galvo.DefaultFovXMm : _galvoDefaultFovXMm;
+        public double DefaultFovYMm => _galvo != null ? _galvo.DefaultFovYMm : _galvoDefaultFovYMm;
+        public double LastScanFovXMm => _galvo != null ? _galvo.LastScanFovXMm : _galvoDefaultFovXMm;
+        public double LastScanFovYMm => _galvo != null ? _galvo.LastScanFovYMm : _galvoDefaultFovYMm;
+
         public bool IsExternalRemapLoaded { get; private set; } = false;
         public string LoadedRemapPath { get; private set; } = string.Empty;
 
-        /// <summary>true(권장): FFT 유효 깊이(1024 byte) 출력 / false: 레거시 2배 복사(2048 byte) 출력</summary>
         public bool UseHalfDepthOutput { get; set; } = true;
-
         public int OutputDepthSize => UseHalfDepthOutput ? (_spectrumSize / 2) : _spectrumSize;
         public int EffectiveDspThreads => _maxDspThreads > 0 ? _maxDspThreads : Math.Max(1, Environment.ProcessorCount - 2);
 
@@ -170,8 +179,8 @@ namespace OctEngine_Ascan.Engines
         public bool IsLiveBScan => _isLiveBScan;
         public bool IsVolumeScanning => _isVolumeScanning;
         public bool IsGalvoReady => _galvo != null && _galvo.IsInitialized;
+        public GalvoController Galvo => _galvo;
 
-        // Parallel.For 스레드별 무할당 작업 버퍼 (누적합 Highpass 버퍼 포함)
         private sealed class DspThreadBuffer
         {
             public readonly float[] KSpec;
@@ -203,14 +212,12 @@ namespace OctEngine_Ascan.Engines
             _baseDispersionPhase = new double[_spectrumSize];
             _processedAscanBuffer = new byte[OutputDepthSize];
 
-            // 0. Intel MKL 네이티브 FFT 활성화 (개별 FFT는 단일 스레드, B-Scan 라인 단위로 C# 병렬화)
             IsNativeMklActive = Control.TryUseNativeMKL();
             Control.MaxDegreeOfParallelism = 1;
             Log($"[DSP] Native MKL Active: {IsNativeMklActive} (Provider: {FourierTransformControl.Provider}, Threads: {EffectiveDspThreads})");
 
             try
             {
-                // 1. Setup.xml 설정 로드
                 string comPort = "COM4";
                 int baudRate = 115200;
                 double exposure = 3.33;
@@ -222,7 +229,6 @@ namespace OctEngine_Ascan.Engines
                 _lineRateHz = Math.Max(1000, lineRate);
                 _processedAscanBuffer = new byte[OutputDepthSize];
 
-                // 2. 외부 실측 교정 파일(remap.txt)이 지정되어 있으면 우선 적용, 없으면 C0~C3 다항식 적용
                 bool remapApplied = false;
                 if (!string.IsNullOrWhiteSpace(_configuredRemapPath))
                 {
@@ -234,21 +240,27 @@ namespace OctEngine_Ascan.Engines
                     ResetToPolynomialCalibration();
                 }
 
-                // 3. 기본 시리얼 광원(SLD) 연결 (실패 시에도 스캐너/분광기 구동 가능하도록 경고만 기록)
-                _serialLight = new SerialLdPdLightAdapter();
-                _light = _serialLight;
-                if (_serialLight.Connect(comPort, baudRate))
-                {
-                    _light.SetIntensity(50);
-                    _light.SetEmission(false);
-                }
-                else
-                {
-                    Log($"[Warning] LDPD Laser Port({comPort}) Connect Failed.");
-                }
+                // 광원 / 광감쇠기 초기화 (Serial | NiAo | NiDio)
+                InitializeConfiguredLight(comPort, baudRate);
 
-                // 4. NI-USB-6211 갈보 및 트리거 초기화
-                _galvo = new GalvoController();
+                // NI-USB-6211 갈보 및 트리거 초기화 (물리 스케일 및 서보 지연·안정화 파라미터 주입)
+                _galvo = new GalvoController
+                {
+                    VoltsPerMmX = _galvoVoltsPerMmX,
+                    VoltsPerMmY = _galvoVoltsPerMmY,
+                    OffsetVoltsX = _galvoOffsetVoltsX,
+                    OffsetVoltsY = _galvoOffsetVoltsY,
+                    InvertAxisX = _galvoInvertX,
+                    InvertAxisY = _galvoInvertY,
+                    DefaultFovXMm = _galvoDefaultFovXMm,
+                    DefaultFovYMm = _galvoDefaultFovYMm,
+                    ImagingTailSamples = _galvoImagingTailSamples,
+                    ServoLagSamples = _galvoServoLagSamples,
+                    SettlingTimeMs = _galvoSettlingTimeMs,
+                    TriggerOutputTerminal = _galvoTriggerTerminal
+                };
+                _galvo.LogGenerated += msg => Log(msg);
+
                 if (!_galvo.Initialize(daqDevice, galvoMaxVoltage, _lineRateHz))
                 {
                     LastError = $"NI-DAQ Galvo({daqDevice}) 초기화 실패 (NI MAX 디바이스명을 확인하세요).";
@@ -256,7 +268,7 @@ namespace OctEngine_Ascan.Engines
                     return false;
                 }
 
-                // 5. USB 3.0 분광기 초기화
+                // USB 3.0 분광기 초기화
                 _spectrometer = new SpectrometerController
                 {
                     SimulationMode = _specSimMode
@@ -284,9 +296,44 @@ namespace OctEngine_Ascan.Engines
             }
         }
 
-        /// <summary>
-        /// 외부 광원·광감쇠기(예: NI AO Thorlabs V800 또는 DIO 셔터) 컨트롤러로 런타임 교체
-        /// </summary>
+        private void InitializeConfiguredLight(string comPort, int baudRate)
+        {
+            if (string.Equals(_lightType, "NiAo", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(_lightType, "NiDio", StringComparison.OrdinalIgnoreCase))
+            {
+                var mode = string.Equals(_lightType, "NiAo", StringComparison.OrdinalIgnoreCase)
+                    ? NiLightControlMode.AnalogAttenuator
+                    : NiLightControlMode.DigitalShutter;
+
+                var niLight = new NiDaqLightController(mode, _lightDaqChannel, _lightMinVolts, _lightMaxVolts, _lightInvertLogic);
+                niLight.LogGenerated += msg => Log(msg);
+                _light = niLight;
+
+                if (niLight.Initialize())
+                {
+                    _light.SetIntensity(50);
+                    _light.SetEmission(false);
+                }
+                else
+                {
+                    Log($"[Warning] NI-DAQ Light/Attenuator({_lightDaqChannel}) 초기화 실패.");
+                }
+                return;
+            }
+
+            _serialLight = new SerialLdPdLightAdapter();
+            _light = _serialLight;
+            if (_serialLight.Connect(comPort, baudRate))
+            {
+                _light.SetIntensity(50);
+                _light.SetEmission(false);
+            }
+            else
+            {
+                Log($"[Warning] LDPD Laser Port({comPort}) Connect Failed.");
+            }
+        }
+
         public void SetCustomLightController(IOctLightController customController)
         {
             if (customController == null) return;
@@ -295,9 +342,6 @@ namespace OctEngine_Ascan.Engines
             Log($"[Light] Custom Light Controller attached: {customController.GetType().Name}");
         }
 
-        /// <summary>
-        /// 기존 장비 규격의 2줄 CSV 교정 파일(1줄: k-리샘플링 인덱스, 2줄: 픽셀별 분산 위상 rad) 로드
-        /// </summary>
         public bool LoadRemapFile(string filePath, bool invertPhase = false)
         {
             if (string.IsNullOrWhiteSpace(filePath)) return false;
@@ -402,9 +446,6 @@ namespace OctEngine_Ascan.Engines
             }
         }
 
-        /// <summary>
-        /// 외부 remap.txt 대신 Setup.xml의 성적서 다항식(C0~C3) 교정 테이블로 복귀
-        /// </summary>
         public void ResetToPolynomialCalibration()
         {
             _baseDispersionPhase = new double[_spectrumSize];
@@ -425,7 +466,7 @@ namespace OctEngine_Ascan.Engines
             try
             {
                 _light?.SetEmission(true);
-                _galvo?.MoveToSpot(0, 0);
+                _galvo?.MoveToSpotMm(0.0, 0.0);
                 _spectrometer.SetExternalTriggerMode(false);
                 _spectrometer.StartAcquisition(1, 0);
                 Thread.Sleep(40);
@@ -476,15 +517,12 @@ namespace OctEngine_Ascan.Engines
             _backgroundSpectrum = new float[_spectrumSize];
         }
 
-        /// <summary>
-        /// 1D Spot A-Scan 정렬 프리뷰 시작 (갈보 원점 고정 + 내부 Free-Run 폴링)
-        /// </summary>
         public void StartLive()
         {
             if (!_isInitialized || _isVolumeScanning) return;
             if (_isLive) StopLive();
 
-            _galvo?.MoveToSpot(0, 0);
+            _galvo?.MoveToSpotMm(0.0, 0.0);
             _spectrometer.SetExternalTriggerMode(false);
             _spectrometer.StartAcquisition(1, 0);
             _light?.SetEmission(true);
@@ -496,16 +534,13 @@ namespace OctEngine_Ascan.Engines
             Task.Run(() => SpotLiveAcquisitionLoop(token), token);
         }
 
-        /// <summary>
-        /// 실시간 연속 2D B-Scan 라이브 프리뷰 시작 (갈보 연속 왕복 + 외부 트리거 B-Scan 스트리밍)
-        /// </summary>
         public void StartLiveBScan(short startX = -16000, short endX = 16000, short fixedY = 0, int xLines = 512)
         {
             if (!_isInitialized || _isVolumeScanning) return;
             if (_isLive) StopLive();
 
             xLines = Math.Max(64, Math.Min(2048, xLines));
-            int totalTriggerLines = xLines + _flybackSamples;
+            int totalTriggerLines = _galvo.GetTotalSamplesPerFrame(xLines, _flybackSamples);
 
             _light?.SetEmission(true);
             _spectrometer.SetExternalTriggerMode(true);
@@ -518,7 +553,7 @@ namespace OctEngine_Ascan.Engines
             CancellationToken token = _liveCts.Token;
             Task.Run(() => LiveBscanAcquisitionLoop(xLines, totalTriggerLines, token), token);
 
-            Log($"[LIVE B-SCAN] 연속 단면 스트리밍 시작 (X:{startX}~{endX}, Y:{fixedY}, Lines:{xLines})");
+            Log($"[LIVE B-SCAN] 연속 단면 스트리밍 시작 (FOV X:{_galvo.LastScanFovXMm:F2}mm, Lines:{xLines}, Triggers/Frame:{totalTriggerLines})");
         }
 
         public void StopLive()
@@ -537,9 +572,6 @@ namespace OctEngine_Ascan.Engines
             _light?.SetEmission(false);
         }
 
-        /// <summary>
-        /// 진행 중인 3D 볼륨 스캔 즉시 중단 (ALL Stop / E-STOP 연동용, 0.25초 이내 정지)
-        /// </summary>
         public void CancelVolumeScan()
         {
             lock (_scanCancelLock)
@@ -560,18 +592,42 @@ namespace OctEngine_Ascan.Engines
             }
         }
 
-        // IOctAcquisitionEngine 인터페이스 호환용 기본 시그니처 유지
+        public void MoveGalvoToMm(double xMm, double yMm)
+        {
+            if (_galvo != null && _galvo.IsInitialized)
+            {
+                _galvo.MoveToSpotMm(xMm, yMm);
+            }
+        }
+
         public Task<byte[]> AcquireVolumeDataAsync(short startX, short endX, short startY, short pitchY, int xLines, int yFrames)
         {
             return AcquireVolumeDataAsync(startX, endX, startY, pitchY, xLines, yFrames, CancellationToken.None);
         }
 
-        /// <summary>
-        /// 3D 볼륨 수집 및 멀티코어 MKL 병렬 변환 (CancellationToken 즉시 중단 및 코어 배분 포함)
-        /// </summary>
-        public async Task<byte[]> AcquireVolumeDataAsync(
+        public Task<byte[]> AcquireVolumeDataAsync(
             short startX, short endX, short startY, short pitchY,
             int xLines, int yFrames, CancellationToken cancellationToken)
+        {
+            return RunVolumeAcquisitionCoreAsync(
+                () => _galvo.ExecuteVolumeScan(startX, endX, startY, pitchY, xLines, yFrames, _flybackSamples),
+                xLines, yFrames, cancellationToken);
+        }
+
+        /// <summary>
+        /// 물리 치수(mm) 직접 지정 3D 볼륨 수집 (보조 카메라 호모그래피 ROI 연동용)
+        /// </summary>
+        public Task<byte[]> AcquireVolumeByMmAsync(
+            double startXMm, double endXMm, double startYMm, double endYMm,
+            int xLines, int yFrames, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return RunVolumeAcquisitionCoreAsync(
+                () => _galvo.ExecuteVolumeScanMm(startXMm, endXMm, startYMm, endYMm, xLines, yFrames, _flybackSamples),
+                xLines, yFrames, cancellationToken);
+        }
+
+        private async Task<byte[]> RunVolumeAcquisitionCoreAsync(
+            Action startGalvoAction, int xLines, int yFrames, CancellationToken cancellationToken)
         {
             if (!_isInitialized) throw new InvalidOperationException("Engine is not initialized.");
             if (_isLive) StopLive();
@@ -579,7 +635,10 @@ namespace OctEngine_Ascan.Engines
             int specSize = _spectrumSize;
             int outDepth = OutputDepthSize;
             int bscanBytes = xLines * outDepth;
-            int totalTriggerLinesPerFrame = xLines + _flybackSamples;
+
+            // GalvoController의 선형 연장(ImagingTailSamples) + Flyback을 포함한 정확한 프레임당 트리거 수 동기화
+            int totalTriggerLinesPerFrame = _galvo.GetTotalSamplesPerFrame(xLines, _flybackSamples);
+            int servoLag = _galvo.EffectiveServoLagSamples;
             byte[] volumeBuffer = new byte[bscanBytes * yFrames];
 
             CancellationTokenSource linkedCts;
@@ -619,10 +678,10 @@ namespace OctEngine_Ascan.Engines
                         _spectrometer.SetExternalTriggerMode(true);
                         _spectrometer.StartAcquisition(linesPerFrame: totalTriggerLinesPerFrame, expectedFrames: yFrames);
 
-                        // 2. NI-DAQ 갈보 파형 + PFI4 트리거 동시 시작
-                        _galvo.ExecuteVolumeScan(startX, endX, startY, pitchY, xLines, yFrames, _flybackSamples);
+                        // 2. 갈보 시작점 선행 이동 + Settling 대기 후 PFI 트리거 클럭 동시 출력
+                        startGalvoAction();
 
-                        // 3. Y 프레임 루프 (250ms 분할 대기로 취소 응답 지연 최소화)
+                        // 3. Y 프레임 루프 (서보 지연 오프셋 servoLag 만큼 시프트하여 유효 xLines 추출)
                         for (int y = 0; y < yFrames; y++)
                         {
                             scanToken.ThrowIfCancellationRequested();
@@ -654,7 +713,7 @@ namespace OctEngine_Ascan.Engines
                             {
                                 DspThreadBuffer work = threadLocalBuf.Value;
                                 int lineDstOffset = frameBaseOffset + (x * outDepth);
-                                ProcessRawToAscan(rawFrameBuffer[x], volumeBuffer, lineDstOffset, work);
+                                ProcessRawToAscan(rawFrameBuffer[servoLag + x], volumeBuffer, lineDstOffset, work);
                             });
                             dspSw.Stop();
                             processedFrames++;
@@ -668,7 +727,6 @@ namespace OctEngine_Ascan.Engines
                             }
                         }
 
-                        // 4. 예상 스캔 시간 기반 동적 타임아웃 대기
                         if (!scanToken.IsCancellationRequested)
                         {
                             int expectedScanMs = (int)Math.Ceiling(((double)totalTriggerLinesPerFrame * yFrames / Math.Max(1000, _lineRateHz)) * 1000.0) + 10000;
@@ -680,6 +738,9 @@ namespace OctEngine_Ascan.Engines
                         _galvo?.Stop();
                         _spectrometer?.StopAcquisition();
                         _light?.SetEmission(false);
+
+                        // 스캔 종료 후 미러를 부드럽게 원점(0mm, 0mm)으로 파킹
+                        try { _galvo?.MoveToSpotMm(0.0, 0.0); } catch { }
 
                         lock (_scanCancelLock)
                         {
@@ -698,8 +759,8 @@ namespace OctEngine_Ascan.Engines
                 double dspSec = Math.Max(1e-6, dspSw.Elapsed.TotalSeconds);
                 double dspRateKhz = (totalAscans / dspSec) / 1000.0;
 
-                Log($"[DSP Benchmark] Volume {xLines}x{processedFrames}x{outDepth} ({volumeBuffer.Length / (1024 * 1024)}MB) | " +
-                    $"Total: {totalSw.ElapsedMilliseconds}ms | Pure DSP: {dspSw.ElapsedMilliseconds}ms ({dspRateKhz:F1} kHz, MKL:{IsNativeMklActive}, LUT:{(IsExternalRemapLoaded ? "Remap" : "Poly")})");
+                Log($"[DSP Benchmark] Volume {xLines}x{processedFrames}x{outDepth} ({LastScanFovXMm:F2}x{LastScanFovYMm:F2}x{AxialRangeMm:F2}mm) | " +
+                    $"Total: {totalSw.ElapsedMilliseconds}ms | Pure DSP: {dspSw.ElapsedMilliseconds}ms ({dspRateKhz:F1} kHz, MKL:{IsNativeMklActive})");
 
                 return volumeBuffer;
             }, scanToken);
@@ -770,10 +831,12 @@ namespace OctEngine_Ascan.Engines
                         centerAscan = new byte[outDepth];
                     }
 
+                    int servoLag = _galvo.EffectiveServoLagSamples;
+
                     Parallel.For(0, xLines, parallelOpts, x =>
                     {
                         DspThreadBuffer work = threadLocalBuf.Value;
-                        ProcessRawToAscan(rawFrameBuffer[x], workingBscan, x * outDepth, work);
+                        ProcessRawToAscan(rawFrameBuffer[servoLag + x], workingBscan, x * outDepth, work);
                     });
 
                     var liveHandler = LiveBscanReceived;
@@ -784,11 +847,10 @@ namespace OctEngine_Ascan.Engines
                         liveHandler.Invoke(this, new BscanDataEventArgs(frameIdx, 0, xLines, outDepth, frameCopy));
                     }
 
-                    // 2D 라이브 중에도 중앙 X 라인의 1D A-Scan 프로파일을 ~30fps로 동시 공급
                     if (AscanReceived != null && ascanThrottleSw.ElapsedMilliseconds >= 33)
                     {
                         Buffer.BlockCopy(workingBscan, centerX * outDepth, centerAscan, 0, outDepth);
-                        AscanReceived.Invoke(this, new AscanDataEventArgs(centerAscan, rawFrameBuffer[centerX]));
+                        AscanReceived.Invoke(this, new AscanDataEventArgs(centerAscan, rawFrameBuffer[servoLag + centerX]));
                         ascanThrottleSw.Restart();
                     }
 
@@ -813,6 +875,9 @@ namespace OctEngine_Ascan.Engines
         {
             try
             {
+                if (!string.Equals(_lightType, "Serial", StringComparison.OrdinalIgnoreCase))
+                    return _light != null && _light.IsConnected;
+
                 if (_serialLight == null)
                 {
                     _serialLight = new SerialLdPdLightAdapter();
@@ -829,6 +894,13 @@ namespace OctEngine_Ascan.Engines
 
         public bool ReconnectLaser(string portName, int baudRate, out string detailLog)
         {
+            if (!string.Equals(_lightType, "Serial", StringComparison.OrdinalIgnoreCase))
+            {
+                bool ok = _light != null && _light.IsConnected;
+                detailLog = ok ? $"NI-DAQ Light Mode ({_lightType}: {_lightDaqChannel})" : $"NI-DAQ Light Disconnected ({_lightDaqChannel})";
+                return ok;
+            }
+
             if (_serialLight == null)
             {
                 _serialLight = new SerialLdPdLightAdapter();
@@ -839,9 +911,6 @@ namespace OctEngine_Ascan.Engines
 
         public void SetLaserIntensity(int percent) => _light?.SetIntensity(percent);
 
-        /// <summary>
-        /// Raw 1라인 -> 배경 차감 -> O(N) 누적합 Highpass(DC/포락선 제거) -> k-보간 & 분산 보상 -> MKL FFT -> dB 매핑
-        /// </summary>
         private void ProcessRawToAscan(ushort[] raw, byte[] dstBuffer, int dstOffset, DspThreadBuffer work)
         {
             int n = _spectrumSize;
@@ -855,7 +924,6 @@ namespace OctEngine_Ascan.Engines
             float[] fracArr = lut.Frac;
             Complex32[] wdTable = _windowDispersionTable;
 
-            // 1. Background 차감 및 누적합 동시 계산
             prefix[0] = 0f;
             float runningSum = 0f;
             for (int i = 0; i < n; i++)
@@ -866,7 +934,6 @@ namespace OctEngine_Ascan.Engines
                 prefix[i + 1] = runningSum;
             }
 
-            // 1-2. 슬라이딩 평균 Highpass 필터 (광원 가우시안 포락선 및 잔류 DC 드리프트 제거)
             if (EnableSpectralHighpass)
             {
                 int hw = Math.Max(8, Math.Min(n / 4, HighpassHalfWindow));
@@ -886,7 +953,6 @@ namespace OctEngine_Ascan.Engines
                     kSpec[i] -= mean;
             }
 
-            // 2. 등간격 파수(k) 선형 보간 + Hanning Window + (실측 LUT 위상 + A2/A3) 복소 곱셈
             for (int i = 0; i < n; i++)
             {
                 int idx = map[i];
@@ -900,10 +966,8 @@ namespace OctEngine_Ascan.Engines
                 fftBuffer[i] = new Complex32(sample * wd.Real, sample * wd.Imaginary);
             }
 
-            // 3. 고속 Forward FFT
             Fourier.Forward(fftBuffer, FourierOptions.NoScaling);
 
-            // 4. 상단 DC 마스킹 및 [MinDb ~ MaxDb] -> [0 ~ 255] 스케일링
             int half = n / 2;
             int dcCut = Math.Max(0, Math.Min(half, DcCutoffBins));
             double minDb = MinDb;
@@ -967,9 +1031,18 @@ namespace OctEngine_Ascan.Engines
                 var lightNode = root.Element("Light");
                 if (lightNode != null)
                 {
+                    string lType = lightNode.Element("Type")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(lType)) _lightType = lType;
+
                     var portElem = lightNode.Element("Port") ?? lightNode.Element("ComPort");
                     if (!string.IsNullOrWhiteSpace(portElem?.Value)) comPort = portElem.Value.Trim();
                     if (int.TryParse(lightNode.Element("BaudRate")?.Value, out int pBaud)) baudRate = pBaud;
+
+                    string lChan = lightNode.Element("DaqChannel")?.Value?.Trim();
+                    if (!string.IsNullOrEmpty(lChan)) _lightDaqChannel = lChan;
+                    if (double.TryParse(lightNode.Element("MinVolts")?.Value, NumberStyles.Float, inv, out double minV)) _lightMinVolts = minV;
+                    if (double.TryParse(lightNode.Element("MaxVolts")?.Value, NumberStyles.Float, inv, out double maxV)) _lightMaxVolts = maxV;
+                    if (bool.TryParse(lightNode.Element("InvertLogic")?.Value, out bool invL)) _lightInvertLogic = invL;
                 }
 
                 var camNode = root.Element("Camera");
@@ -995,6 +1068,34 @@ namespace OctEngine_Ascan.Engines
                         maxVoltage = pVolt;
                     if (int.TryParse(galvoNode.Element("FlybackSamples")?.Value, out int pFly))
                         flybackSamples = pFly;
+
+                    if (double.TryParse(galvoNode.Element("VoltsPerMmX")?.Value, NumberStyles.Float, inv, out double vpmX) && vpmX > 0.05)
+                        _galvoVoltsPerMmX = vpmX;
+                    if (double.TryParse(galvoNode.Element("VoltsPerMmY")?.Value, NumberStyles.Float, inv, out double vpmY) && vpmY > 0.05)
+                        _galvoVoltsPerMmY = vpmY;
+                    if (double.TryParse(galvoNode.Element("OffsetVoltsX")?.Value, NumberStyles.Float, inv, out double offX))
+                        _galvoOffsetVoltsX = offX;
+                    if (double.TryParse(galvoNode.Element("OffsetVoltsY")?.Value, NumberStyles.Float, inv, out double offY))
+                        _galvoOffsetVoltsY = offY;
+                    if (bool.TryParse(galvoNode.Element("InvertX")?.Value, out bool invX))
+                        _galvoInvertX = invX;
+                    if (bool.TryParse(galvoNode.Element("InvertY")?.Value, out bool invY))
+                        _galvoInvertY = invY;
+
+                    if (double.TryParse(galvoNode.Element("FovXMm")?.Value, NumberStyles.Float, inv, out double fovX) && fovX > 0.1)
+                        _galvoDefaultFovXMm = fovX;
+                    if (double.TryParse(galvoNode.Element("FovYMm")?.Value, NumberStyles.Float, inv, out double fovY) && fovY > 0.1)
+                        _galvoDefaultFovYMm = fovY;
+
+                    if (int.TryParse(galvoNode.Element("ImagingTailSamples")?.Value, out int tailS))
+                        _galvoImagingTailSamples = Math.Max(0, tailS);
+                    if (int.TryParse(galvoNode.Element("ServoLagSamples")?.Value, out int lagS))
+                        _galvoServoLagSamples = Math.Max(0, lagS);
+                    if (int.TryParse(galvoNode.Element("SettlingTimeMs")?.Value, out int setMs))
+                        _galvoSettlingTimeMs = Math.Max(0, setMs);
+
+                    string trigTerm = galvoNode.Element("TriggerTerminal")?.Value?.Trim();
+                    if (trigTerm != null) _galvoTriggerTerminal = trigTerm;
                 }
 
                 var dspNode = root.Element("Dsp");
@@ -1030,8 +1131,13 @@ namespace OctEngine_Ascan.Engines
                     new XDeclaration("1.0", "utf-8", "yes"),
                     new XElement("Setup",
                         new XElement("Light",
+                            new XElement("Type", "Serial"),
                             new XElement("Port", "COM4"),
-                            new XElement("BaudRate", "115200")
+                            new XElement("BaudRate", "115200"),
+                            new XElement("DaqChannel", "Dev2/ao0"),
+                            new XElement("MinVolts", 0.0),
+                            new XElement("MaxVolts", 5.0),
+                            new XElement("InvertLogic", true)
                         ),
                         new XElement("Camera",
                             new XElement("SimulationMode", true),
@@ -1059,7 +1165,19 @@ namespace OctEngine_Ascan.Engines
                         new XElement("Galvo",
                             new XElement("DeviceName", "Dev1"),
                             new XElement("MaxVoltage", 5.0),
-                            new XElement("FlybackSamples", 64)
+                            new XElement("VoltsPerMmX", 1.0),
+                            new XElement("VoltsPerMmY", 1.0),
+                            new XElement("OffsetVoltsX", 0.0),
+                            new XElement("OffsetVoltsY", 0.0),
+                            new XElement("InvertX", false),
+                            new XElement("InvertY", false),
+                            new XElement("FovXMm", 4.0),
+                            new XElement("FovYMm", 4.0),
+                            new XElement("FlybackSamples", 64),
+                            new XElement("ImagingTailSamples", 20),
+                            new XElement("ServoLagSamples", 0),
+                            new XElement("SettlingTimeMs", 200),
+                            new XElement("TriggerTerminal", "")
                         )
                     )
                 );
@@ -1092,7 +1210,7 @@ namespace OctEngine_Ascan.Engines
             for (int i = 0; i < size; i++)
             {
                 double w = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (size - 1)));
-                double u = (i - half) / half; // [-1.0, +1.0] 정규화 파수
+                double u = (i - half) / half;
                 double lutPhase = (basePhi != null && i < basePhi.Length) ? basePhi[i] : 0.0;
                 double totalPhase = lutPhase + (a2 * u * u) + (a3 * u * u * u);
 
